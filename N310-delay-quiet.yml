@@ -77,6 +77,11 @@ cell_cfg:
   tac: 7
   pci: 1
 
+  pusch:
+    # 2026-12-03: one UE PUSCH wider than ~45 PRBs fails CRC at every MCS (even QPSK) and caused
+    # RLF on the eMBB dongle; capping per-UE UL width keeps eMBB UL at ~23 Mbit/s with a 45% slice.
+    max_rb_size: 45
+
   slicing:
     - sst: 1
       sd: 0
