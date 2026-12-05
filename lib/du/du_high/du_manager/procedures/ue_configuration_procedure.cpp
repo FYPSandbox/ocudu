@@ -68,15 +68,6 @@ void ue_configuration_procedure::operator()(coro_context<async_task<f1ap_ue_cont
   // > Update DU UE bearers.
   update_ue_context();
 
-  // > Notify E2 layer about UE context update (check registry directly for latest notifiers).
-  if (!request.drbs_to_setup.empty()) {
-    for (auto* notifier : e2_du_notifier_registry::get_instance().get_ue_context_notifiers()) {
-      if (notifier != nullptr) {
-        notify_e2_ue_context_update(notifier);
-      }
-    }
-  }
-
   // > Update MAC bearers.
   CORO_AWAIT_VALUE(mac_res, update_mac_and_sched(ue_res_cfg_resp.cs_rnti_requested));
 
@@ -87,6 +78,15 @@ void ue_configuration_procedure::operator()(coro_context<async_task<f1ap_ue_cont
       ue->resources.set_cs_rnti(mac_res.cs_rnti_allocated.value());
     } else {
       ue->resources.clear_cs_rnti();
+    }
+  }
+
+  // After RRC re-establishment the CU restores DRBs through modification requests.
+  if (mac_res.result && (!request.drbs_to_setup.empty() || !request.drbs_to_mod.empty())) {
+    for (auto* notifier : e2_du_notifier_registry::get_instance().get_ue_context_notifiers()) {
+      if (notifier != nullptr) {
+        notify_e2_ue_context_update(notifier);
+      }
     }
   }
 
@@ -542,13 +542,16 @@ void ue_configuration_procedure::handle_rrc_reconfiguration_complete_ind()
 
 void ue_configuration_procedure::notify_e2_ue_context_update(e2_du_ue_context_notifier* notifier)
 {
-  // Collect all S-NSSAIs from the UE's DRBs.
+  // Collect S-NSSAIs from the UE's instantiated DRBs only.
   e2_ue_context_info ue_ctx;
   ue_ctx.ue_index = ue->ue_index;
   ue_ctx.crnti    = ue->rnti;
 
   std::vector<s_nssai_t> slices_seen;
   for (const auto& drb_cfg : ue->resources->drbs) {
+    if (ue->bearers.drbs().count(drb_cfg.drb_id) == 0) {
+      continue;
+    }
     bool already_present = false;
     for (const auto& seen_slice : slices_seen) {
       if (seen_slice.sst == drb_cfg.s_nssai.sst && seen_slice.sd == drb_cfg.s_nssai.sd) {
