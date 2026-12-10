@@ -19,8 +19,8 @@ static const char build_mode[] = "unknown";
 #endif
 #endif
 
-static const char build_hash[] = "1f0d4b85fe";
+static const char build_hash[] = "6e856a79c1";
 
-static const char build_info[] = "commit 1f0d4b85fe on branch fyp-branch";
+static const char build_info[] = "commit 6e856a79c1 on branch fyp-branch";
 
 } // namespace ocudu
