@@ -11,12 +11,32 @@
 #include "tests/test_doubles/utils/test_rng.h"
 #include "ocudu/asn1/rrc_nr/cell_group_config.h"
 #include "ocudu/du/du_cell_config_helpers.h"
+#include "ocudu/e2/e2_du_notifier_registry.h"
 #include "ocudu/mac/config/mac_config_helpers.h"
 #include "ocudu/rlc/rlc_srb_config_factory.h"
 #include <gtest/gtest.h>
 
 using namespace ocudu;
 using namespace odu;
+
+namespace {
+
+class e2_ue_context_recorder : public e2_du_ue_context_notifier
+{
+public:
+  e2_ue_context_recorder() { e2_du_notifier_registry::get_instance().register_ue_context_notifier(this); }
+  ~e2_ue_context_recorder() override
+  {
+    e2_du_notifier_registry::get_instance().unregister_ue_context_notifier(this);
+  }
+
+  void on_ue_context_update(const e2_ue_context_info& ue_ctx) override { updates.push_back(ue_ctx); }
+  void on_ue_context_release(du_ue_index_t /*ue_index*/) override {}
+
+  std::vector<e2_ue_context_info> updates;
+};
+
+} // namespace
 
 class ue_config_tester : public du_manager_proc_tester, public ::testing::Test
 {
@@ -210,6 +230,8 @@ TEST_F(ue_config_tester, when_du_manager_receives_ue_config_request_then_mac_and
 
 TEST_F(ue_config_tester, when_du_manager_completes_ue_configuration_procedure_then_response_has_rrc_container)
 {
+  e2_ue_context_recorder e2;
+
   // Start Procedure.
   f1ap_ue_context_update_request req =
       create_f1ap_ue_context_update_request(test_ue->ue_index, {srb_id_t::srb2}, {drb_id_t::drb1});
@@ -217,6 +239,7 @@ TEST_F(ue_config_tester, when_du_manager_completes_ue_configuration_procedure_th
 
   // MAC finishes config.
   ASSERT_FALSE(proc.ready());
+  EXPECT_TRUE(e2.updates.empty());
   mac_finishes_ue_config(test_ue->ue_index, true);
 
   // Check DU manager response to UE Config Request from F1AP.
@@ -224,6 +247,24 @@ TEST_F(ue_config_tester, when_du_manager_completes_ue_configuration_procedure_th
   f1ap_ue_context_update_response resp = proc.get();
   ASSERT_TRUE(resp.result);
   ASSERT_NO_FATAL_FAILURE(check_du_to_cu_rrc_container(req, resp.cell_group_cfg, nullptr, true));
+  ASSERT_EQ(e2.updates.size(), 1);
+  EXPECT_EQ(e2.updates.front().ue_index, test_ue->ue_index);
+  EXPECT_EQ(e2.updates.front().crnti, test_ue->rnti);
+  ASSERT_EQ(e2.updates.front().slices.size(), 1);
+  EXPECT_EQ(e2.updates.front().slices.front(), req.drbs_to_setup.front().qos_info.s_nssai);
+}
+
+TEST_F(ue_config_tester, when_mac_reconfiguration_fails_then_e2_context_is_not_published)
+{
+  e2_ue_context_recorder e2;
+  const auto             req = create_f1ap_ue_context_update_request(test_ue->ue_index, {}, {drb_id_t::drb1});
+  start_procedure(req);
+  ASSERT_FALSE(proc.ready());
+  mac_finishes_ue_config(test_ue->ue_index, false);
+
+  ASSERT_TRUE(proc.ready());
+  EXPECT_FALSE(proc.get().result);
+  EXPECT_TRUE(e2.updates.empty());
 }
 
 TEST_F(ue_config_tester, when_du_manager_finishes_processing_ue_config_request_then_mac_rlc_f1c_bearers_are_connected)
@@ -443,6 +484,8 @@ TEST_F(ue_config_tester, when_drb_to_be_released_does_not_exist_then_request_is_
 TEST_F(ue_config_tester,
        when_reestablishment_is_signalled_then_bearers_are_marked_as_reestablishRLC_and_cell_config_are_sent)
 {
+  e2_ue_context_recorder e2;
+
   // Mark UE as reestablishing.
   test_ue->reestablished_cfg_pending = std::make_unique<du_ue_resource_config>();
   test_ue->reestablished_cfg_pending->srbs.emplace(srb_id_t::srb1);
@@ -461,7 +504,15 @@ TEST_F(ue_config_tester,
   old_bearer.rlc_cfg                               = make_default_srb_rlc_config();
   old_bearer.mac_cfg                               = make_default_drb_mac_lc_config();
   old_bearer.qos.qos_desc.get_nondyn_5qi().five_qi = uint_to_five_qi(9);
+  old_bearer.s_nssai.sst                          = slice_service_type{2};
   du_ue_resource_config reest_cfg_copy             = *test_ue->reestablished_cfg_pending;
+
+  // An empty request supplies no F1-U tunnel for the restored DRB.
+  f1ap_ue_context_update_request empty_req{};
+  empty_req.ue_index = test_ue->ue_index;
+  ASSERT_TRUE(this->configure_ue(empty_req).result);
+  EXPECT_NE(test_ue->reestablished_cfg_pending, nullptr);
+  EXPECT_TRUE(e2.updates.empty());
 
   // Run procedure to modify DRB1.
   f1ap_ue_context_update_request req =
@@ -469,6 +520,11 @@ TEST_F(ue_config_tester,
   f1ap_ue_context_update_response res = this->configure_ue(req);
   ASSERT_TRUE(res.result);
   ASSERT_NO_FATAL_FAILURE(check_du_to_cu_rrc_container(req, res.cell_group_cfg, &reest_cfg_copy, true));
+  ASSERT_EQ(e2.updates.size(), 1);
+  EXPECT_EQ(e2.updates.front().ue_index, test_ue->ue_index);
+  EXPECT_EQ(e2.updates.front().crnti, test_ue->rnti);
+  ASSERT_EQ(e2.updates.front().slices.size(), 1);
+  EXPECT_EQ(e2.updates.front().slices.front(), reest_cfg_copy.drbs[drb_id_t::drb1].s_nssai);
 }
 
 TEST_F(ue_config_tester,
